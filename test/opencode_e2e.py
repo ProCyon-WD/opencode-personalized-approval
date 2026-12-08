@@ -11,6 +11,7 @@ import shutil
 import socket
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -30,15 +31,19 @@ class FixtureModel(BaseHTTPRequestHandler):
         last_user = next((m["content"] for m in reversed(messages) if m["role"] == "user"), "")
         if isinstance(last_user, list):
             last_user = "\n".join(p.get("text", "") for p in last_user)
+        if last_user == "VERIFY_AUDIT_PRIVACY":
+            self.server.followup_messages = messages
         text = "ok"
         if last_user.startswith("Extract persistent file approval preferences"):
+            self.server.review_calls += 1
             item = json.loads(last_user.splitlines()[-1])[0]
             text = json.dumps([{"selector": item["file"], "evidence": [item["id"]], "inference": "inferred"}])
-        task = re.search(r"TEST_WRITE ([\w/.-]+) (\w+)", last_user)
+        task = re.search(r"TEST_(WRITE|APPEND) ([\w/.-]+) (\w+)", last_user)
         tool = None
         if task and messages[-1]["role"] == "user" and request.get("tools"):
+            content = "old\n" + task[3] + "\n" if task[1] == "APPEND" else task[3]
             tool = {"index": 0, "id": "call_" + uuid4().hex, "type": "function",
-                    "function": {"name": "write", "arguments": json.dumps({"path": task[1], "content": task[2]})}}
+                    "function": {"name": "write", "arguments": json.dumps({"path": task[2], "content": content})}}
         base = {"id": "fixture", "created": 1, "model": "local"}
         self.send_response(200)
         if not request.get("stream"):
@@ -69,16 +74,24 @@ def until(fn, label, timeout=25):
 
 
 class LocalHost:
-    def __init__(self, binary, work, model_port):
+    def __init__(self, binary, work, model_port, plugin_options=None):
         self.binary = binary
         self.work = work
         self.project = work / "project"
         self.project.mkdir()
         config = work / "config" / "opencode"
-        plugin = config / "plugins" / "opencode-personalized-approval"
+        plugin_dir = config / "plugins" if plugin_options is None else work / "packages"
+        plugin = plugin_dir / "opencode-personalized-approval"
         shutil.copytree(Path(__file__).resolve().parents[1], plugin, ignore=shutil.ignore_patterns("node_modules", ".git", "__pycache__"))
         (self.project / "opencode.json").write_text(json.dumps({
+            **({"plugins": [{"package": str(plugin), "options": plugin_options}]} if plugin_options is not None else {}),
             "model": "fixture/local",
+            "formatter": {"fixture": {
+                "extensions": [".fmt"],
+                "command": [sys.executable, "-c",
+                            "import pathlib,sys; p=pathlib.Path(sys.argv[1]); p.write_text(p.read_text().upper())",
+                            "$FILE"],
+            }},
             "permissions": [{"action": "edit", "resource": "*", "effect": "ask"},
                             {"action": "edit", "resource": "docs/blocked.md", "effect": "deny"}],
             "providers": {"fixture": {"name": "Local fixture", "package": "@opencode/ai/providers/openai-compatible",
@@ -91,10 +104,10 @@ class LocalHost:
             self.port = s.getsockname()[1]
         self.client = build_opener(ProxyHandler({}))
 
-    def api(self, route, payload=None):
+    def api(self, route, payload=None, method=None):
         auth = base64.b64encode(("opencode:" + self.password).encode()).decode()
         req = Request(f"http://127.0.0.1:{self.port}/api/{route}",
-                      data=None if payload is None else json.dumps(payload).encode(),
+                      data=None if payload is None else json.dumps(payload).encode(), method=method,
                       headers={"Authorization": "Basic " + auth, "Content-Type": "application/json"})
         try:
             with self.client.open(req, timeout=30) as r:
@@ -127,11 +140,12 @@ class LocalHost:
                     process.kill()
                     process.wait()
 
-    def session(self):
-        return "session/" + self.api("session", {"model": {"providerID": "fixture", "id": "local"}})["data"]["id"]
+    def session(self, inherit=False):
+        options = {} if inherit else {"model": {"providerID": "fixture", "id": "local"}}
+        return "session/" + self.api("session", options)["data"]["id"]
 
 
-def verify(host):
+def verify(host, model):
     docs = host.project / "docs"
     docs.mkdir()
     guide = docs / "guide.md"
@@ -141,7 +155,7 @@ def verify(host):
     def prompt(s, text):
         host.api(s + "/prompt", {"text": text})
     def write(s, filename, text):
-        prompt(s, f"TEST_WRITE docs/{filename} {text}")
+        prompt(s, f"TEST_WRITE {docs / filename} {text}")
     def cmd(s, arg):
         host.api(s + "/command", {"name": "approval", "text": arg})
     def pending(s):
@@ -155,7 +169,9 @@ def verify(host):
             return session["time"].get("idle", 0) >= session["time"].get("busy", 1)
         until(check, "expected session idle")
     with host.running():
-        s = host.session()
+        s = host.session(inherit=True)
+        assert host.api(s)["data"]["subpath"] == "module"
+        cmd(s, "help")
         write(s, "guide.md", "first")
         reply(s, "once")
         until(lambda: guide.read_text() == "first", "first write")
@@ -167,26 +183,50 @@ def verify(host):
             assert status == "candidate"
             cmd(s, "learn --model current")
             assert db.execute("SELECT COUNT(*) FROM reviews").fetchone()[0] == 1
+            cmd(s, "show " + rule)
+            def audit_message():
+                return next((m for m in host.api(s + "/context")["data"] if m["type"] == "synthetic"
+                             and rule in m.get("description", "") and '"reviews"' in m["description"]), None)
+            prompt(s, "VERIFY_AUDIT_PRIVACY")
+            shown = until(audit_message, "client-visible audit")
+            detail = json.loads(shown["description"])
+            assert detail["reviews"][0]["source"] == rule
+            request_id = detail["evidence"][0]["reference"]
+            assert request_id
+            followup = until(lambda: getattr(model, "followup_messages", None), "next model request")
+            sent = json.dumps(followup)
+            assert rule not in sent and request_id not in sent and detail["evidence"][0]["id"] not in sent
+            idle(s)
             cmd(s, "activate " + rule + " --selector docs/*.md")
             write(s, "guide.md", "second")
             until(lambda: guide.read_text() == "second", "activated wildcard")
             idle(s)
+            prompt(s, "TEST_WRITE docs/guide.md relative")
+            reply(s, "reject")
+            idle(s)
+            assert guide.read_text() == "second"
             cmd(s, "revoke " + rule + " --here")
             write(s, "guide.md", "third")
             reply(s, "reject")
             assert guide.read_text() == "second"
             idle(s)
             fork = "session/" + host.api(s + "/fork", {})["data"]["id"]
-            write(fork, "guide.md", "forked")
-            until(lambda: guide.read_text() == "forked", "fork uses shared rule")
-            idle(fork)
-            prompt(fork, "本会话覆盖 `docs/guide.md` 还是先问我。")
+            prompt(fork, "本会话覆盖 `docs/guide.md`，还是问我。")
             until(lambda: db.execute("SELECT COUNT(*) FROM rules WHERE session=? AND status='revoked'",
                                      (fork.split("/")[1],)).fetchone()[0], "fork correction")
             write(fork, "guide.md", "stopped")
             reply(fork, "reject")
-            assert guide.read_text() == "forked"
+            assert guide.read_text() == "second"
             other = host.session()
+            sample = docs / "sample.fmt"
+            sample.write_text("old\n")
+            cmd(other, "propose append docs/sample.fmt")
+            append_id = db.execute("SELECT id FROM rules WHERE operation='append'").fetchone()[0]
+            cmd(other, "activate " + append_id)
+            prompt(other, f"TEST_APPEND {sample} added")
+            reply(other, "once")
+            idle(other)
+            assert sample.read_text() == "OLD\nADDED\n"
             write(other, "blocked.md", "forbidden")
             until(lambda: any(m.get("type") == "assistant" and any(
                 part.get("type") == "tool" for part in m.get("content", []))
@@ -196,8 +236,49 @@ def verify(host):
     with host.running():
         write(s, "guide.md", "afterrestart")
         reply(s, "reject")
-        assert guide.read_text() == "forked"
-    print("PASS: discovery, native approval, local/model learning, activation, revocation, fork, native deny, restart")
+        assert guide.read_text() == "second"
+    # Same Git project and resource name, different launch directory and approval database.
+    sibling = host.project.parent / "sibling"
+    (sibling / "docs").mkdir(parents=True)
+    docs = sibling / "docs"
+    guide = docs / "guide.md"
+    guide.write_text("sibling original")
+    host.project = sibling
+    with host.running():
+        other = host.session()
+        cmd(other, "help")
+        write(other, "guide.md", "change")
+        reply(other, "reject")
+        assert guide.read_text() == "sibling original"
+    print("PASS: subdirectory isolation, audit privacy, inherited model, first-turn veto, formatter, native deny, restart")
+
+
+def verify_automatic(host, model):
+    with host.running():
+        s = host.session(inherit=True)
+        sid = s.split("/")[1]
+        file = host.project / "ordinary.md"
+        file.write_text("initial")
+        before = model.review_calls
+        host.api(s + "/prompt", {"text": f"TEST_WRITE {file} updated"})
+        request = until(lambda: host.api(s + "/permission")["data"], "native request")[0]
+        host.api(s + "/permission/" + request["id"] + "/reply", {"decision": "once"})
+        database = next((host.work / "state" / "opencode-personalized-approval").glob("*.sqlite"))
+        with contextlib.closing(sqlite3.connect(database)) as db:
+            def completed():
+                return db.execute("SELECT count(*) FROM auto_reviews WHERE session=? AND owner IS NULL", (sid,)).fetchone()[0]
+            until(completed, "automatic model review committed")
+            previous_turn = db.execute("SELECT n FROM turns WHERE session=?", (sid,)).fetchone()[0]
+            host.api(s + "/prompt", {"text": "continue normally"})
+            until(lambda: db.execute("SELECT n FROM turns WHERE session=?", (sid,)).fetchone()[0] > previous_turn,
+                  "second automatic learning tick")
+            assert model.review_calls == before + 1
+            host.api(s, method="DELETE")
+            until(lambda: not db.execute("SELECT 1 FROM turns WHERE session=?", (sid,)).fetchone(), "deleted-session cleanup")
+            assert completed() == 0
+            assert db.execute("SELECT count(*) FROM reviews").fetchone()[0] == 1
+            assert db.execute("SELECT count(*) FROM evidence JOIN links ON evidence.id=links.evidence").fetchone()[0] == 1
+    print("PASS: periodic learning skips completed inputs; deleted-session cleanup preserves linked evidence")
 
 
 if __name__ == "__main__":
@@ -207,10 +288,22 @@ if __name__ == "__main__":
     if not binary:
         parser.error("OpenCode executable missing")
     with tempfile.TemporaryDirectory(prefix="approval-e2e-") as work, ThreadingHTTPServer(("127.0.0.1", 0), FixtureModel) as model:
+        model.review_calls = 0
         thread = threading.Thread(target=model.serve_forever, daemon=True)
         thread.start()
         try:
-            verify(LocalHost(binary, Path(work), model.server_port))
+            host = LocalHost(binary, Path(work).resolve(), model.server_port)
+            # Launch in a Git subdirectory, with a project root distinct from the approval root.
+            subprocess.run(["git", "init", "-q", str(host.project)], check=True)
+            module = host.project / "module"
+            module.mkdir()
+            host.project = module
+            verify(host, model)
+            automatic = Path(work).resolve() / "automatic"
+            automatic.mkdir()
+            verify_automatic(LocalHost(binary, automatic, model.server_port, {
+                "learnEvery": 1, "learnModel": "current", "pruneDeletedSessions": True,
+            }), model)
         finally:
             model.shutdown()
             thread.join()

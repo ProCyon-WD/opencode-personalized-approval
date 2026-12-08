@@ -4,7 +4,7 @@ import path from "node:path"
 const operations = new Set(["create", "overwrite", "edit", "append"])
 const literal = /^[\p{L}\p{N}_-][\p{L}\p{N} _.\-]*$/u
 const sensitive =
-  /(?:^(?:credentials?|aws[_-]?credentials|cookies?|login\.keychain|keychain(?:-db)?|bank[_-]?account|credit[_-]?card|card[_-]?number|payment[_-]?method|crypto[_-]?wallet|wallet\.dat|secrets?|private[-_]?keys?|tokens?|passwords?|passwd|shadow|keychains?|keyrings?|id_(?:rsa|dsa|ecdsa|ed25519)|authorized_keys|opencode\.jsonc?|AGENTS\.md)(?:[._-]|$)|(?:^|[._-])(?:secrets?|credentials?|passwords?|tokens?|api[_-]?keys?|access[_-]?keys?)(?:[._-]|$)|\.(?:env|pem|p12|pfx|jks|keystore|kdbx|key)$)/i
+  /(?:^(?:credentials?|aws[_-]?credentials|cookies?|login\.keychain|keychain(?:-db)?|bank[_-]?account|credit[_-]?card|card[_-]?number|payment[_-]?method|crypto[_-]?wallet|wallet\.dat|secrets?|private[-_]?keys?|tokens?|passwords?|passwd|shadow|keychains?|keyrings?|id_(?:rsa|dsa|ecdsa|ed25519)|authorized_keys|opencode\.jsonc?|AGENTS(?:\.override)?\.md|CLAUDE(?:\.local)?\.md|GEMINI\.md|service[-_]account\.json)(?:[._-]|$)|(?:^|[._-])(?:secrets?|credentials?|passwords?|tokens?|api[_-]?keys?|access[_-]?keys?)(?:[._-]|$)|\.(?:env|pem|p12|pfx|jks|keystore|kdbx|key)$)/i
 const reserved = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i
 const parts = (s) => s.replaceAll("\\", "/").split("/")
 export const folded = (s) => s.normalize("NFKC").toUpperCase().toLowerCase()
@@ -56,7 +56,7 @@ export function capture(event) {
     return {
       tool,
       path: input.path,
-      content: input.content.length <= 1024 * 1024 ? input.content : undefined,
+      content: Buffer.byteLength(input.content, "utf8") <= 1024 * 1024 ? input.content : undefined,
     }
   if (
     tool === "edit" &&
@@ -70,8 +70,11 @@ export function capture(event) {
   const lines = input.patchText.trimEnd().split(/\r?\n/)
   if (lines[0] !== "*** Begin Patch" || lines.at(-1) !== "*** End Patch") return
   const header = /^\*\*\* (Add|Update) File: (.+)$/.exec(lines[1])
-  if (!header || lines.slice(2, -1).some((s) => s.startsWith("*** "))) return
-  if (!lines.slice(2, -1).some((s) => s.startsWith("+") && s.slice(1).trim())) return
+  if (!header) return
+  const body = lines.slice(2, -1)
+  if (body.some((line) => line.startsWith("*** "))) return
+  if (header[1] === "Add" && body.some((line) => !line.startsWith("+"))) return
+  if (!body.some((line) => line.startsWith("+") && line.slice(1).trim())) return
   return { tool: header[1] === "Add" ? "patch-add" : "patch-update", path: header[2] }
 }
 
@@ -123,7 +126,11 @@ export function bind(location, root, call, event) {
     !["added", "modified"].includes(preview.status)
   )
     return
+  // OpenCode 2.4.5 reports resource names relative to the tool's active cwd.
+  // The permission hook has no environment or cwd. An absolute tool input and
+  // the matching plain local resource independently identify the same target.
   const raw = call.path
+  if (!path.isAbsolute(raw) || (process.platform === "win32" && path.parse(raw).root.length <= 1)) return
   if (raw.includes("\0") || parts(raw).includes("..") || (process.platform !== "win32" && raw.includes("\\")))
     return
   try {

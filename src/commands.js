@@ -11,7 +11,7 @@ export function preference(text) {
   if (reference && (!reference[1] || validSelector(reference[1])))
     return { here: true, selector: reference[1], intent: "revoke", recent: true }
   const match =
-    /^(本会话|这个项目|本项目|以后)(?:以后)?(允许直接|允许自动|可以直接)?(覆盖|新建|修改|编辑|追加)\s*(?:`([^`]+)`|“([^”]+)”|([^\s，。`“”]+?))\s*(还是先问我|先问我|需要询问|不要免审)?$/u.exec(
+    /^(本会话|这个项目|本项目|以后)(?:以后)?(允许直接|允许自动|可以直接)?(覆盖|新建|修改|编辑|追加)\s*(?:`([^`]+)`|“([^”]+)”|([^\s，。`“”]+?))\s*(?:(?:[，,]\s*)?(还是(?:先)?问我|先问我|需要询问|不要免审))?$/u.exec(
       value,
     )
   if (!match || Boolean(match[2]) === Boolean(match[7])) return
@@ -32,7 +32,8 @@ const help = [
   "/approval activate ID [--here] [--selector docs/*.md]",
   "/approval revoke ID [--here] [--selector docs/guide.md]",
   "/approval propose overwrite docs/*.md [--here]",
-  "动作可选 create、overwrite、edit、append。--here 表示仅当前会话。",
+  "--here 表示仅当前会话。create、overwrite、edit 的工具调用需使用可核实的本地绝对路径。",
+  "OpenCode 2.4.5 的原生 write 可能在审批后格式化；append 规则在此版本沿用宿主审批。",
 ].join("\n")
 
 // This command is registered in the client command menu, never as a model tool.
@@ -49,7 +50,7 @@ export function command(store, session, input) {
   const [verb, ...rest] = args
   if ((!verb || verb === "help") && !rest.length) return help
   if (verb === "learn" && !rest.length)
-    return `已核对 ${store.learn(session)} 条批准证据。用 /approval list 查看候选。`
+    return `本次学习采用 ${store.learn(session)} 条批准证据。用 /approval list 查看候选。`
   if (verb === "list" && !rest.length)
     return (
       store
@@ -64,7 +65,7 @@ export function command(store, session, input) {
       "SELECT e.* FROM evidence e JOIN links l ON e.id=l.evidence WHERE l.rule=? ORDER BY e.at,e.id",
       rule.id,
     )
-    const reviews = store.all("SELECT evidence,query,inference,model FROM reviews WHERE rule=?", rule.id)
+    const reviews = store.reviews(rule.id)
     return JSON.stringify({ rule, evidence, reviews }, null, 2)
   }
   if (verb === "propose") {
@@ -72,9 +73,10 @@ export function command(store, session, input) {
     if (
       rest.length < 2 ||
       rest.length > 3 ||
-      (flag && flag !== "--here") ||
+      (flag !== undefined && flag !== "--here") ||
       !isOperation(op) ||
-      !validSelector(selector)
+      !validSelector(selector) ||
+      selector === "--here"
     )
       throw new Error(help)
     const id = store.rule(flag ? session : "", op, selector, "用户手动提议")

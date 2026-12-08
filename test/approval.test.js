@@ -1,6 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync, linkSync } from "node:fs"
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync, linkSync, realpathSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { DatabaseSync } from "node:sqlite"
@@ -10,7 +10,7 @@ import { command, preference } from "../src/commands.js"
 import { learnWithModel } from "../src/model-learning.js"
 
 function files(t) {
-  const root = mkdtempSync(path.join(tmpdir(), "approval-test-"))
+  const root = realpathSync.native(mkdtempSync(path.join(tmpdir(), "approval-test-")))
   mkdirSync(path.join(root, "docs"))
   writeFileSync(path.join(root, "docs/guide.md"), "hello\n")
   t.after(() => rmSync(root, { recursive: true, force: true }))
@@ -36,28 +36,28 @@ function decide(root, file, tool, input, status, extra = {}) {
 test("native preview and current filesystem distinguish create, overwrite, append and edit", (t) => {
   const root = files(t)
   const file = "docs/guide.md"
-  assert.equal(decide(root, file, "write", { path: file, content: "new" }, "modified").operation, "overwrite")
+  assert.equal(decide(root, file, "write", { path: path.join(root, file), content: "new" }, "modified").operation, "overwrite")
   assert.equal(
-    decide(root, file, "write", { path: file, content: "hello\nmore\n" }, "modified", {
+    decide(root, file, "write", { path: path.join(root, file), content: "hello\nmore\n" }, "modified", {
       additions: 1,
       deletions: 0,
     }).operation,
     "append",
   )
   assert.equal(
-    decide(root, file, "edit", { path: file, oldString: "hello", newString: "hi" }, "modified").operation,
+    decide(root, file, "edit", { path: path.join(root, file), oldString: "hello", newString: "hi" }, "modified").operation,
     "edit",
   )
   const newFile = "docs/new.md"
-  assert.equal(decide(root, newFile, "write", { path: newFile, content: "hi" }, "added").operation, "create")
-  assert.equal(decide(root, file, "write", { path: file, content: "hi" }, "added"), undefined)
-  assert.equal(decide(root, file, "write", { path: file, content: "" }, "modified"), undefined)
-  assert.equal(decide(root, file, "write", { path: newFile, content: "hi" }, "modified"), undefined)
+  assert.equal(decide(root, newFile, "write", { path: path.join(root, newFile), content: "hi" }, "added").operation, "create")
+  assert.equal(decide(root, file, "write", { path: path.join(root, file), content: "hi" }, "added"), undefined)
+  assert.equal(decide(root, file, "write", { path: path.join(root, file), content: "" }, "modified"), undefined)
+  assert.equal(decide(root, file, "write", { path: path.join(root, newFile), content: "hi" }, "modified"), undefined)
 })
 test("only a single identified patch target participates", (t) => {
   const root = files(t),
     file = "docs/guide.md"
-  const patch = "*** Begin Patch\n*** Update File: docs/guide.md\n@@\n-hello\n+hi\n*** End Patch"
+  const patch = `*** Begin Patch\n*** Update File: ${path.join(root, file)}\n@@\n-hello\n+hi\n*** End Patch`
   assert.equal(decide(root, file, "patch", { patchText: patch }, "modified").operation, "edit")
   for (const line of [
     "*** Delete File: docs/out.md",
@@ -88,7 +88,7 @@ test("symlink parents, sensitive working directories, hard links and outside pat
         base,
         file,
         "write",
-        { path: file, content: "update" },
+        { path: base + path.sep + file, content: "update" },
         file.startsWith("missing") ? "added" : "modified",
       ),
       undefined,
@@ -247,4 +247,212 @@ test("earlier audit records survive a schema upgrade with no invented approval r
   } finally {
     old.close()
   }
+})
+
+test("local authorization requires an absolute input matching the host resource", (t) => {
+  const root = files(t)
+  const resource = "docs/guide.md"
+  for (const input of [resource, path.join(root, "sibling", resource)]) {
+    assert.equal(decide(root, resource, "write", { path: input, content: "new" }, "modified"), undefined)
+  }
+})
+
+test("an explicit first-turn veto needs no tool evidence and stays in its requested scope", (t) => {
+  const db = store(t)
+  const rule = db.rule("", "overwrite", "docs/*.md", "manual")
+  db.change("old", rule, "active", false)
+  db.directive("new", "u0", preference("刚才那个操作还是先问我"))
+  assert.equal(db.list("new").length, 1)
+  db.directive("new", "u1", preference("本会话覆盖 docs/a.md 还是先问我"))
+  assert.equal(db.match("new", "overwrite", "docs/a.md"), undefined)
+  assert.equal(db.match("new", "overwrite", "docs/b.md").id, rule)
+  assert.equal(db.match("old", "overwrite", "docs/a.md").id, rule)
+  assert.equal(db.all("SELECT * FROM evidence").length, 0)
+})
+
+test("derived review records preserve the original proposal across multiple scope changes", (t) => {
+  const db = store(t)
+  const file = "docs/a.md", session = "main"
+  const evidence = observe(db, file)
+  const source = db.rule("", "overwrite", file, "model")
+  db.link(source, evidence)
+  db.run("INSERT INTO reviews VALUES (?,?,?,?,?)", source, evidence, "user-1", "inferred", "local/model")
+  const wider = db.change(session, source, "active", false, "docs/*.md")
+  const here = db.change(session, wider, "active", true)
+  db.change(session, wider, "active", true)
+  const shown = JSON.parse(command(db, session, "show " + here))
+  assert.equal(shown.rule.session, session)
+  assert.equal(shown.rule.selector, "docs/*.md")
+  assert.deepEqual(shown.reviews, [{
+    source, session: "", selector: file, evidence, query: "user-1", inference: "inferred", model: "local/model",
+  }])
+  assert.throws(() => command(db, "other", "show " + here))
+})
+
+test("current model follows explicit, agent, last available session model and host default", async (t) => {
+  const db = store(t)
+  const evidence = observe(db, "docs/a.md", "call")
+  const user = { type: "user", id: "u", text: "update the file" }
+  db.run("INSERT INTO prompts VALUES (?,?,?)", user.id, "main", digest(user.text))
+  const ref = (id) => ({ providerID: "fixture", id })
+  const session = { model: ref("session") }
+  const agents = [{ id: "default-agent", model: ref("agent") }]
+  const history = [user, { type: "assistant", id: "msg-call", model: ref("previous") }]
+  let available = [ref("agent"), ref("previous")]
+  const selected = []
+  const ctx = {
+    session: { get: async () => session, context: async () => history },
+    agent: { list: async () => ({ data: agents }) },
+    model: { list: async () => ({ data: available }), default: async () => ({ data: ref("project") }) },
+    experimental: { generate: { text: async ({ model }) => {
+      selected.push(model.id)
+      return { text: JSON.stringify([{ evidence: [evidence], selector: "docs/a.md", inference: "inferred" }]) }
+    } } },
+  }
+  await learnWithModel(ctx, db, "main", "current", "both")
+  delete session.model
+  await learnWithModel(ctx, db, "main", "current", "both")
+  available = [ref("previous")]
+  await learnWithModel(ctx, db, "main", "current", "both")
+  available = []
+  await learnWithModel(ctx, db, "main", "current", "both")
+  assert.deepEqual(selected, ["session", "agent", "previous", "project"])
+})
+
+test("named first-turn corrections accept both suffixes and punctuation without treating a question as a grant", (t) => {
+  const db = store(t)
+  const grant = db.rule("", "overwrite", "docs/*.md", "manual")
+  db.change("a", grant, "active", false)
+  for (const suffix of ["还是问我", "还是先问我", "，还是问我。", ", 还是先问我"]) {
+    const d = preference("这个项目覆盖 `docs/a.md`" + suffix)
+    assert.deepEqual(d, { here: false, operation: "overwrite", selector: "docs/a.md", intent: "revoke" })
+    db.directive("a", suffix, d)
+    assert.equal(db.match("b", "overwrite", "docs/a.md"), undefined)
+  }
+  assert.equal(preference("本会话允许直接覆盖 docs/a.md 吗？"), undefined)
+  assert.equal(preference("刚才那个操作还是问我").recent, true)
+  assert.throws(() => command(db, "a", "propose overwrite --here"))
+  assert.ok(command(db, "a", "propose overwrite docs/guide.md --here"))
+})
+
+test("instruction files and service credentials retain native approval under existing rules", (t) => {
+  const db = store(t)
+  const root = files(t)
+  const wide = db.rule("", "overwrite", "docs/*.md", "existing")
+  db.change("main", wide, "active", false)
+  for (const name of ["CLAUDE.md", "cLaUdE.local.md", "AGENTS.override.md", "GEMINI.md", "service-account.json"]) {
+    const file = "docs/" + name
+    const absolute = path.join(root, file)
+    writeFileSync(absolute, "fixture")
+    assert.equal(validSelector(file), false)
+    assert.equal(decide(root, file, "write", { path: absolute, content: "updated" }, "modified"), undefined)
+    assert.equal(db.match("main", "overwrite", file), undefined)
+    observe(db, file)
+  }
+  // Old databases may already contain a literal rule and evidence for a now-protected name.
+  db.run("INSERT INTO rules VALUES (?,?,?,?,?,?)", "old", "", "overwrite", "docs/CLAUDE.md", "active", "legacy")
+  assert.throws(() => db.change("main", "old", "active", false, "docs/*.md"))
+  db.change("main", "old", "revoked", false)
+  assert.equal(db.learn("main"), 0)
+  assert.equal(db.match("main", "overwrite", "docs/guide.md").id, wide)
+})
+
+test("write preview limits count UTF-8 bytes and add-file patches accept only added lines", () => {
+  const input = (content) => capture({ tool: "write", info: { name: "write", options: { permission: "edit" } },
+    input: { path: "/tmp/sample.txt", content } })
+  const atLimit = "文".repeat(Math.floor(1024 * 1024 / 3)) + "a"
+  assert.equal(input(atLimit).content, atLimit)
+  assert.equal(input(atLimit + "a").content, undefined)
+  const patch = (body) => capture({ tool: "patch", info: { name: "patch", options: { permission: "edit" } },
+    input: { patchText: "*** Begin Patch\n*** Add File: guide.md\n" + body + "\n*** End Patch" } })
+  assert.equal(patch("+hello\n+world").tool, "patch-add")
+  assert.equal(patch("+hello\n-unexpected"), undefined)
+})
+
+function reviewFixture(db, n, generate) {
+  const user = { type: "user", id: "user", text: "Update the docs" }
+  db.run("INSERT INTO prompts VALUES (?,?,?)", user.id, "main", digest(user.text))
+  const history = [user]
+  for (let i = 0; i < n; i++) {
+    observe(db, "docs/a.md", String(i))
+    history.push({ type: "assistant", id: "msg-" + i })
+  }
+  return {
+    session: { context: async () => history },
+    experimental: { generate: { text: async ({ prompt }) => ({
+      text: JSON.stringify(await generate(JSON.parse(prompt.split("\n").at(-1)))),
+    }) } },
+  }
+}
+
+test("automatic review bounds each tick and checkpoints even empty responses across restarts", async (t) => {
+  const db = store(t)
+  const sent = []
+  const ctx = reviewFixture(db, 15, (batch) => { sent.push(batch.map((e) => e.id)); return [] })
+  const run = (db, model = "local/model") => learnWithModel(ctx, db, "main", model, "both", { automatic: true })
+  await run(db)
+  await run(new Store(db.db))
+  await run(db)
+  assert.deepEqual(sent.map((batch) => batch.length), [12, 3])
+  assert.equal(new Set(sent.flat()).size, 15)
+  // An explicitly requested second model gets an independent checkpoint.
+  await run(db, "local/other")
+  assert.equal(sent[2].length, 12)
+})
+
+test("a concurrent automatic review skips reserved inputs and failed requests are retried", async (t) => {
+  const db = store(t)
+  let unlock, started
+  const gate = new Promise((resolve) => { unlock = resolve })
+  const entered = new Promise((resolve) => { started = resolve })
+  let calls = 0
+  const ctx = reviewFixture(db, 1, async () => {
+    calls++
+    if (calls === 1) { started(); await gate; throw new Error("offline") }
+    return []
+  })
+  const run = () => learnWithModel(ctx, db, "main", "local/model", "both", { automatic: true })
+  const first = run()
+  await entered
+  await run()
+  assert.equal(calls, 1)
+  unlock()
+  await assert.rejects(first, /offline/)
+  await run()
+  await run()
+  assert.equal(calls, 2)
+})
+
+test("learning counts eligible evidence and distinct rules across model batches", async (t) => {
+  const db = store(t)
+  const ctx = reviewFixture(db, 13, (batch) => [
+    { selector: "docs/a.md", inference: "inferred", evidence: [batch[0].id] },
+  ])
+  const result = await learnWithModel(ctx, db, "main", "local/model", "both")
+  assert.match(result, /13 条证据，涉及 1 条/)
+  assert.equal(db.reviews(db.list("main")[0].id).length, 2)
+  observe(db, "docs/a.md", "reject", "reject")
+  assert.equal(db.learn("main"), 0)
+})
+
+test("deleted-session cleanup preserves rules and linked audit history and isolates other sessions", (t) => {
+  const db = store(t)
+  const keep = observe(db, "docs/a.md", "first")
+  const unused = observe(db, "docs/b.md", "second")
+  const other = observe(db, "docs/c.md", "third", "once", "still-open")
+  const rule = db.rule("", "overwrite", "docs/a.md", "manual")
+  db.link(rule, keep)
+  db.run("INSERT INTO reviews VALUES (?,?,?,?,?)", rule, keep, "user-1", "inferred", "local/model")
+  db.run("INSERT INTO prompts VALUES (?,?,?)", "user-1", "main", "keep")
+  db.run("INSERT INTO prompts VALUES (?,?,?)", "user-2", "main", "unused")
+  db.turn("main", 99)
+  db.pruneDeletedSession("main")
+  db.pruneDeletedSession("main")
+  assert.equal(db.get("SELECT id FROM evidence WHERE id=?", unused), undefined)
+  assert.ok(db.get("SELECT id FROM evidence WHERE id=?", other))
+  assert.equal(db.all("SELECT * FROM turns").length, 0)
+  assert.equal(db.all("SELECT * FROM prompts").length, 1)
+  const details = JSON.parse(command(db, "still-open", "show " + rule))
+  assert.equal(details.evidence[0].id, keep)
+  assert.equal(details.reviews[0].query, "user-1")
 })

@@ -29,7 +29,7 @@ export class Store {
     db.exec("PRAGMA busy_timeout=3000")
     this.transaction(() => {
       const { user_version } = db.prepare("PRAGMA user_version").get()
-      if (user_version > 2) throw new Error("审批库版本高于此插件版本")
+      if (user_version > 4) throw new Error("审批库版本高于此插件版本")
       if (user_version === 1) db.exec("ALTER TABLE evidence ADD COLUMN reference TEXT")
       db.exec(`
       CREATE TABLE IF NOT EXISTS evidence (
@@ -48,7 +48,13 @@ export class Store {
       CREATE TABLE IF NOT EXISTS reviews (rule TEXT NOT NULL, evidence TEXT NOT NULL, query TEXT NOT NULL, inference TEXT NOT NULL,
         model TEXT NOT NULL, PRIMARY KEY(rule,evidence,query,inference,model));
       CREATE TABLE IF NOT EXISTS turns (session TEXT PRIMARY KEY, n INTEGER NOT NULL);
-      PRAGMA user_version=2;
+      CREATE TABLE IF NOT EXISTS inherited_reviews (
+        rule TEXT NOT NULL, source TEXT NOT NULL, evidence TEXT NOT NULL, query TEXT NOT NULL,
+        inference TEXT NOT NULL, model TEXT NOT NULL, PRIMARY KEY(rule,source,evidence,query,inference,model));
+      CREATE TABLE IF NOT EXISTS auto_reviews (session TEXT NOT NULL, profile TEXT NOT NULL,
+        input TEXT NOT NULL, owner TEXT, expires INTEGER NOT NULL, PRIMARY KEY(session,profile,input));
+      CREATE INDEX IF NOT EXISTS auto_reviews_owner ON auto_reviews(owner) WHERE owner IS NOT NULL;
+      PRAGMA user_version=4;
     `)
     })
   }
@@ -111,6 +117,7 @@ export class Store {
     )
   }
   match(session, operation, file) {
+    if (!validSelector(file) || file.includes("*")) return
     const rules = this.all(
       "SELECT * FROM rules WHERE operation=? AND (session='' OR session=?) AND status!='candidate'",
       operation,
@@ -127,11 +134,32 @@ export class Store {
       return true
     })
   }
+  reviews(id) {
+    // The originating rule keeps its immutable session and selector even if
+    // a user later activates a wider, narrower or session-local derivative.
+    return this.all(
+      `SELECT r.id AS source, r.session, r.selector, v.evidence, v.query, v.inference, v.model
+      FROM (
+        SELECT rule AS source,evidence,query,inference,model FROM reviews WHERE rule=?
+        UNION
+        SELECT source,evidence,query,inference,model FROM inherited_reviews WHERE rule=?
+      ) v JOIN rules r ON r.id=v.source
+      ORDER BY source,evidence,query,inference,model`,
+      id,
+      id,
+    )
+  }
   change(session, id, status, here, selector) {
     return this.transaction(() => {
       const source = this.get("SELECT * FROM rules WHERE id=? AND (session='' OR session=?)", id, session)
       if (!source) throw new Error("当前工作区或会话没有这条规则")
       if (!["revoked", "active"].includes(status)) throw new Error("无效状态")
+      // A pre-upgrade rule for a newly protected name can still be retired.
+      if (!validSelector(source.selector)) {
+        if (status !== "revoked" || here || selector) throw new Error("此路径已受保护，只能按原范围撤销")
+        this.run("UPDATE rules SET status='revoked' WHERE id=?", id)
+        return id
+      }
       if (status === "active" && source.status === "revoked" && selector && selector !== source.selector)
         throw new Error("请先按原范围重新启用已撤销规则，再更改范围")
       if (
@@ -148,7 +176,16 @@ export class Store {
         selector || source.selector,
         source.reasoning,
       )
-      this.run("INSERT OR IGNORE INTO links SELECT ?, evidence FROM links WHERE rule=?", target, id)
+      if (target !== id) {
+        this.run("INSERT OR IGNORE INTO links SELECT ?, evidence FROM links WHERE rule=?", target, id)
+        for (const review of this.reviews(id)) {
+          if (review.source === target) continue
+          this.run(
+            "INSERT OR IGNORE INTO inherited_reviews VALUES (?,?,?,?,?,?)",
+            target, review.source, review.evidence, review.query, review.inference, review.model,
+          )
+        }
+      }
       this.run("UPDATE rules SET status=? WHERE id=?", status, target)
       return target
     })
@@ -190,7 +227,6 @@ export class Store {
         session,
         operation,
       ).filter((e) => matches(selector, e.file, true))
-      if (!seen.length) return
       const rule = this.rule(scope, operation, selector, "用户明确要求询问")
       this.run("UPDATE rules SET status='revoked' WHERE id=?", rule)
       for (const e of seen) this.link(rule, e.id)
@@ -207,7 +243,8 @@ export class Store {
         session,
       )
       const supported = rows.filter(
-        (e) => !rejects.some((r) => r.operation === e.operation && folded(r.file) === folded(e.file)),
+        (e) => validSelector(e.file) && !e.file.includes("*") &&
+          !rejects.some((r) => r.operation === e.operation && folded(r.file) === folded(e.file)),
       )
       for (const e of supported) this.link(this.rule("", e.operation, e.file, "已观察到的准确路径"), e.id)
       const groups = new Map()
@@ -226,12 +263,27 @@ export class Store {
         for (const e of group) this.link(rule, e.id)
       }
       for (const d of this.all("SELECT * FROM directives WHERE session=? AND intent='allow'", session)) {
+        if (!validSelector(d.selector)) continue
         const seen = supported.filter((e) => e.operation === d.operation && matches(d.selector, e.file))
         if (!seen.length) continue
         const rule = this.rule(d.scope, d.operation, d.selector, "用户明确表达持续偏好")
         for (const e of seen) this.link(rule, e.id)
       }
-      return rows.length
+      return supported.length
+    })
+  }
+  pruneDeletedSession(session) {
+    this.transaction(() => {
+      this.run("DELETE FROM auto_reviews WHERE session=?", session)
+      this.run("DELETE FROM turns WHERE session=?", session)
+      this.run(`DELETE FROM prompts WHERE session=? AND id NOT IN (
+        SELECT query FROM reviews UNION SELECT query FROM inherited_reviews)`, session)
+      this.run(`DELETE FROM directives WHERE session=? AND NOT EXISTS
+        (SELECT 1 FROM rules WHERE session=directives.scope AND operation=directives.operation
+         AND selector=directives.selector)`, session)
+      this.run(`DELETE FROM evidence WHERE session=? AND id NOT IN (
+        SELECT evidence FROM links UNION SELECT evidence FROM reviews
+        UNION SELECT evidence FROM inherited_reviews)`, session)
     })
   }
   turn(session, interval, local = true) {

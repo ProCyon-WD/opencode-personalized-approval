@@ -39,10 +39,23 @@ export default {
       return (
         session?.id === sessionID &&
         !session.parentID &&
-        !session.subpath &&
+        !session.location?.workspaceID &&
         session.location?.directory === directory &&
         session.projectID === project.id
       )
+    }
+
+    if (db) {
+      await ctx.tool.transform((editor) => {
+        const hint = "For personalized approval of a known local file, use its absolute path."
+        for (const tool of ["write", "edit", "patch"]) {
+          editor.update(tool, (info) => {
+            info.description += "\n\n" + hint
+            const mode = info.options?.codemode
+            if (typeof mode?.description === "string") mode.description += "\n\n" + hint
+          })
+        }
+      })
     }
 
     await ctx.tool.hook("execute.before", (e) => {
@@ -62,7 +75,9 @@ export default {
       try {
         if (!(await eligible(e.sessionID))) return
         const action = bind(directory, root, entry.call, e)
-        if (!action) return
+        // The native write may run a formatter after the preview. The v2.4.5
+        // hook cannot attest that an append will preserve the original bytes.
+        if (!action || action.operation === "append") return
         const record = { ...action, session: e.sessionID, message: messageID, call: id }
         remember(evaluated, k, record)
         // Rule lookup and the audit entry commit together with respect to a
@@ -90,7 +105,12 @@ export default {
       }
     })
 
+    const pruneDeleted = ctx.options?.pruneDeletedSessions === true
     function receive({ type, data }) {
+      if (type === "session.deleted" && pruneDeleted && db && data.sessionID) {
+        db.pruneDeletedSession(data.sessionID)
+        return
+      }
       if (type === "permission.asked" && data.source?.type === "tool") {
         const k = key(data.sessionID, data.source.messageID, data.source.id)
         const observed = evaluated.get(k)
@@ -112,7 +132,7 @@ export default {
       }
     }
     const events = ctx.event.subscribe({
-      types: ["permission.asked", "permission.replied"],
+      types: ["permission.asked", "permission.replied", ...(pruneDeleted ? ["session.deleted"] : [])],
       signal: controller.signal,
     })
     const listening = (async () => {
@@ -151,7 +171,7 @@ export default {
           if (!(await eligible(e.sessionID))) return
           const model = ctx.options.learnModel
           const due = db.turn(e.sessionID, interval, !model)
-          if (due && model) await learnWithModel(ctx, db, e.sessionID, model, "both")
+          if (due && model) await learnWithModel(ctx, db, e.sessionID, model, "both", { automatic: true })
         } catch (err) {
           console.error("[personalized-approval] 本轮自动学习未完成", err.message)
         }
@@ -161,12 +181,15 @@ export default {
         name: "approval",
         description: "学习、查看、启用或撤销个性化审批规则",
         async execute({ sessionID, prompt }) {
-          if (!(await eligible(sessionID))) throw new Error("个性化审批需要可访问的本地主会话及审批库")
+          const input = prompt.text.trim()
+          if (input && input !== "help" && !(await eligible(sessionID)))
+            throw new Error("此命令需要本地主会话与可用的审批库，且会话项目和启动目录必须匹配")
           const options = modelOptions(prompt.text)
           const text = options
             ? await learnWithModel(ctx, db, sessionID, options.model, options.anchors)
             : command(db, sessionID, prompt.text)
-          await ctx.session.synthetic({ sessionID, text, description: text, resume: false })
+          // OpenCode displays description, but serializes text into model requests.
+          await ctx.session.synthetic({ sessionID, text: "已执行审批管理命令。", description: text, resume: false })
         },
       }),
     )
