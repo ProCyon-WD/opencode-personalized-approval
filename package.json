@@ -1,0 +1,9 @@
+{
+  "name": "opencode-personalized-approval",
+  "version": "0.1.0",
+  "description": "Learn and review workspace-scoped file approval preferences in OpenCode 2",
+  "type": "module",
+  "exports": { ".": "./src/plugin.js" },
+  "scripts": { "test": "node --test test/*.test.js" },
+  "files": ["src", "README.md"]
+}
