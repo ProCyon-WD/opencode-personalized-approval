@@ -2,7 +2,7 @@
 
 插件从你批准过的文件操作中学习规则。**手动启用候选规则后**，匹配的操作才可以免审。默认使用 TaskAuth，PDP 和 PAP 共用一个本机服务。
 
-**PolicyForge 维护者**可以直接使用 Studio 的 `task-authorization/` 源码，无需单独下载 TaskAuth。参见 [PolicyForge 接入与验收](POLICYFORGE.md)。
+**PolicyForge 维护者**可以直接使用 Studio 的 `task-authorization/` 源码，无需单独下载 TaskAuth。
 
 ## 1. 首次安装
 

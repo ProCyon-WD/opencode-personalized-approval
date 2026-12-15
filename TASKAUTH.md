@@ -4,7 +4,7 @@
 
 ## 启动
 
-适用于 macOS 和 Linux 的同机单用户场景。需要已安装本版插件的 OpenCode 2.4.5、Node.js 22.13+（验证使用 24）、Python 3.11+ 和 TaskAuth 源码。TaskAuth 是外部依赖，可以使用原始 ZIP（验证版本 `f6bdab4`）或 [PolicyForge Studio 的 task-authorization 目录](POLICYFORGE.md)（验证版本 `40596ba`）。
+适用于 macOS 和 Linux 的同机单用户场景。需要已安装本版插件的 OpenCode 2.4.5、Node.js 22.13+（验证使用 24）、Python 3.11+ 和 TaskAuth 源码。TaskAuth 是外部依赖，可以使用原始 ZIP（验证版本 `f6bdab4`）或 PolicyForge Studio 的 `task-authorization/` 目录（验证版本 `40596ba`）。
 
 ### 终端一，启动服务
 
