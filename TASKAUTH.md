@@ -4,11 +4,11 @@
 
 ## 启动
 
-适用于 macOS 和 Linux 的同机单用户场景。需要已安装本版插件的 OpenCode 2.4.5、Node.js 22.13+（验证使用 24）、Python 3.11+ 和 TaskAuth 源码。验证所用的 TaskAuth 源码版本为 `f6bdab4`。它是外部依赖，不包含在插件里。
+适用于 macOS 和 Linux 的同机单用户场景。需要已安装本版插件的 OpenCode 2.4.5、Node.js 22.13+（验证使用 24）、Python 3.11+ 和 TaskAuth 源码。TaskAuth 是外部依赖，可以使用原始 ZIP（验证版本 `f6bdab4`）或 [PolicyForge Studio 的 task-authorization 目录](POLICYFORGE.md)（验证版本 `40596ba`）。
 
 ### 终端一，启动服务
 
-先进入已更新的插件根目录。示例假设 TaskAuth 的原始 ZIP 位于下载目录。虚拟环境放在插件目录之外。首次使用时执行以下命令。
+先进入已更新的插件根目录。首次使用时，在插件目录之外创建虚拟环境并安装依赖。
 
 ```sh
 venv="${XDG_DATA_HOME:-$HOME/.local/share}/opencode-approval-venv"
@@ -16,14 +16,16 @@ python3 -m venv "$venv"
 "$venv/bin/python" -m pip install 'cryptography>=42'
 ```
 
-以后每次启动服务只需执行下面两行。看到 `OpenCode TaskAuth listening on http://127.0.0.1:8788` 后，保持该终端运行。
+每次启动时按源码位置设置 `taskauth`，然后运行启动脚本。下例默认使用 ZIP。如果两个仓库在同一父目录下，取消注释 Studio 那一行即可。
 
 ```sh
 venv="${XDG_DATA_HOME:-$HOME/.local/share}/opencode-approval-venv"
-PYTHON="$venv/bin/python" sh service/start.sh "$HOME/Downloads/openclaw_task_authorization-main.zip"
+taskauth="$HOME/Downloads/openclaw_task_authorization-main.zip"
+# taskauth="../PolicyForge-Studio/task-authorization"
+PYTHON="$venv/bin/python" sh service/start.sh "$taskauth"
 ```
 
-启动脚本可直接从原始 ZIP 中加载 Python 包。也可以把参数换成解压后的项目根目录（其中应有 `pdp/taskauth/server.py`）。已将兼容的 `taskauth-pdp` 安装到所选 Python 环境时，可省略源码参数。此模式不需要 OpenClaw Gateway、Docker、Cedar 或模型密钥来运行授权服务。
+看到 `OpenCode TaskAuth listening on http://127.0.0.1:8788` 后，保持该终端运行。脚本接受原始 ZIP 或包含 `pdp/taskauth/server.py` 的目录。已将兼容的 `taskauth-pdp` 安装到所选 Python 环境时，可省略源码参数。启动授权服务无需 OpenClaw Gateway、Docker、Cedar 或模型密钥。
 
 ### 终端二，启动 OpenCode
 
@@ -42,7 +44,7 @@ opencode --standalone
 
 - 看到 **TaskAuth PDP/PAP 已连接** 表示已完成带签名的 PAP 请求，并从服务端读取到当前工作区和会话的规则统计。
 - 看到 **本地 SQLite 已连接** 表示当前进程使用独立模式。请检查环境变量、插件选项和实际加载的插件版本。
-- 连接失败时，检查服务是否运行，以及两个终端的用户、`XDG_CONFIG_HOME` 和端口是否一致。服务和客户端都用环境变量 `PERSONALIZED_APPROVAL_PORT` 覆盖默认端口 8788。外部服务端口 8787 上未经扩展的 TaskAuth 不能处理这些请求。
+- 连接失败时，检查服务是否运行，以及两个终端的用户、`XDG_CONFIG_HOME` 和端口是否一致。服务和客户端都用环境变量 `PERSONALIZED_APPROVAL_PORT` 覆盖默认端口 8788。Studio 默认映射到宿主机 `18787` 的 PDP 没有注册本插件的 `opencode` 场景和 PAP 路由。
 
 ### 可选的本地模式
 
@@ -117,10 +119,11 @@ flowchart TD
 
 ## 运行测试
 
-在插件根目录和包含 `cryptography` 的 Python 环境执行。测试会启动临时回环服务，不使用真实模型账号或个人规则库。
+在插件根目录执行。下例默认使用原始 ZIP，使用 Studio 时取消注释第二行。测试会启动临时回环服务，不使用真实模型账号或个人规则库。
 
 ```sh
 export PYTHONPATH="$HOME/Downloads/openclaw_task_authorization-main.zip/openclaw_task_authorization-main/pdp"
+# export PYTHONPATH="$PWD/../PolicyForge-Studio/task-authorization/pdp"
 export PYTHON="${XDG_DATA_HOME:-$HOME/.local/share}/opencode-approval-venv/bin/python"
 npm test
 npm run test:taskauth
