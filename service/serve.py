@@ -122,6 +122,8 @@ class ApprovalPolicyStore(PolicyStore):
 
 class ApprovalApp:
     def __init__(self):
+        # TaskAuth handlers with PMS support must use the registered OpenCode adapter.
+        self.pms = None
         root = state_dir()
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.key = user_key()

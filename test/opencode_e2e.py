@@ -74,9 +74,10 @@ def until(fn, label, timeout=25):
 
 
 class LocalHost:
-    def __init__(self, binary, work, model_port, plugin_options=None, *, backend="local"):
-        self.backend = backend
-        self.policy_state = work / ("service-state" if backend == "taskauth" else "state")
+    def __init__(self, binary, work, model_port, plugin_options=None, *, backend=None):
+        self.backend_override = backend
+        self.backend = backend or "taskauth"
+        self.policy_state = work / ("service-state" if self.backend == "taskauth" else "state")
         self.binary = binary
         self.work = work
         self.project = work / "project"
@@ -120,7 +121,11 @@ class LocalHost:
 
     @contextlib.contextmanager
     def policy_service(self, env):
-        env["PERSONALIZED_APPROVAL_BACKEND"] = self.backend
+        # Exercise the real plugin default even if the test runner has an override.
+        if self.backend_override is None:
+            env.pop("PERSONALIZED_APPROVAL_BACKEND", None)
+        else:
+            env["PERSONALIZED_APPROVAL_BACKEND"] = self.backend_override
         if self.backend == "local":
             yield
             return
@@ -333,7 +338,8 @@ def verify_automatic(host, model):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--opencode", default="opencode")
-    parser.add_argument("--backend", choices=["local", "taskauth"], default="local")
+    parser.add_argument("--backend", choices=["local", "taskauth"],
+                        help="Override the plugin backend. Omit to test the TaskAuth default.")
     args = parser.parse_args()
     binary = shutil.which(args.opencode)
     if not binary:

@@ -23,7 +23,7 @@ export default {
     if (!workspaceID) {
       try {
         root = realpathSync.native(directory)
-        const backend = process.env.PERSONALIZED_APPROVAL_BACKEND ?? ctx.options?.backend ?? "local"
+        const backend = process.env.PERSONALIZED_APPROVAL_BACKEND ?? ctx.options?.backend ?? "taskauth"
         if (!["local", "taskauth"].includes(backend)) throw new Error("未知审批后端")
         db = backend === "taskauth" ? new TaskAuth(ctx.location, root) : await openStore(ctx.location, root)
       } catch (error) {

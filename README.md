@@ -1,46 +1,47 @@
 # OpenCode 个性化审批插件
 
-插件根据你批准过的文件操作生成候选规则。**手动启用后**，匹配的操作才会跳过审批。默认用本地 SQLite 保存规则，无需启动额外服务。
+插件根据你批准过的文件操作生成候选规则，手动启用后才会免审。默认使用 **TaskAuth**，由 PDP 判断是否免审，PAP 管理规则和审批记录。两者共用一个本机服务。
 
-## 1. 安装 OpenCode
+## 1. 首次安装
 
-以下步骤适用于 macOS 和 Linux。请先安装 Git 和 [Node.js 24](https://nodejs.org/zh-cn/download)（含 npm）。已有 OpenCode 2.4.5 可跳过此步。
+适用于 macOS 和 Linux。先安装 Git、[Node.js 24](https://nodejs.org/zh-cn/download) 和 Python 3.11+，将单独获取的 TaskAuth 源码包放在 `~/Downloads/openclaw_task_authorization-main.zip`，无需解压。
+
+已有 OpenCode 2.4.5 可跳过第一条命令。已通过 Git 安装插件的用户，请在插件目录执行 `git pull --ff-only` 代替重新克隆。
 
 ```sh
 npm install -g @opencode/cli@2.4.5
-opencode --version
-```
 
-## 2. 安装插件
-
-在终端执行一次，将插件安装到当前用户的全局插件目录。无需编译或安装插件依赖。
-
-```sh
 plugins="${XDG_CONFIG_HOME:-$HOME/.config}/opencode/plugins"
 mkdir -p "$plugins"
 git clone https://github.com/ProCyon-WD/opencode-personalized-approval.git \
   "$plugins/opencode-personalized-approval"
+
+venv="${XDG_DATA_HOME:-$HOME/.local/share}/opencode-approval-venv"
+python3 -m venv "$venv"
+"$venv/bin/python" -m pip install 'cryptography>=42'
 ```
 
-## 3. 启动并验证
+## 2. 启动 PDP 和 PAP（终端一）
 
-进入你要使用的项目目录，在终端启动 OpenCode。
+```sh
+plugin="${XDG_CONFIG_HOME:-$HOME/.config}/opencode/plugins/opencode-personalized-approval"
+venv="${XDG_DATA_HOME:-$HOME/.local/share}/opencode-approval-venv"
+PYTHON="$venv/bin/python" sh "$plugin/service/start.sh" "$HOME/Downloads/openclaw_task_authorization-main.zip"
+```
+
+看到 `OpenCode TaskAuth listening on http://127.0.0.1:8788` 后保持该终端运行。服务停止时，原本需要审批的操作仍会询问。
+
+## 3. 启动 OpenCode（终端二）
+
+进入你的项目目录，运行以下命令。
 
 ```sh
 opencode --standalone
 ```
 
-在 **OpenCode 会话**中输入以下命令。
+在 OpenCode 会话中输入 `/approval status`，看到 **TaskAuth PDP/PAP 已连接** 即部署成功。首次使用时，输入 `/connect` 连接模型服务，再用 `/models` 选择支持工具调用的模型。
 
-```text
-/approval status
-```
-
-看到 **本地 SQLite 已连接** 就说明安装成功。如果找不到 `/approval`，请确认 `opencode-personalized-approval` 目录下直接包含 `package.json` 和 `src/`，然后重启 OpenCode。
-
-首次使用时，输入 `/connect` 连接模型服务，再用 `/models` 选择支持工具调用的模型。
-
-**可选**　如需由 TaskAuth 统一决策和管理规则，请按 [TaskAuth 部署指南](TASKAUTH.md) 启动服务并切换后端。
+如需独立运行，可跳过 TaskAuth 依赖和服务启动，改用 `PERSONALIZED_APPROVAL_BACKEND=local opencode --standalone`。更多配置见 [TaskAuth 部署指南](TASKAUTH.md)。
 
 ## 端到端示例
 

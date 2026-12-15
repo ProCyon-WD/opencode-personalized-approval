@@ -1,6 +1,6 @@
 # OpenCode 接入 TaskAuth PDP 和 PAP
 
-插件有两个后端。`local` 保留原来的独立运行方式。`taskauth` 将免审决策交给 TaskAuth 的策略决策点（PDP），将规则、审批证据和学习进度交给策略管理点（PAP）。同一套 `/approval` 命令适用于两种模式。
+插件默认使用 `taskauth` 后端。PDP 判断本次操作是否免审，PAP 管理规则、审批证据和学习进度。两者随同一个本机服务启动。OpenCode 只负责连接该服务。
 
 ## 启动
 
@@ -25,12 +25,12 @@ PYTHON="$venv/bin/python" sh service/start.sh "$HOME/Downloads/openclaw_task_aut
 
 启动脚本可直接从原始 ZIP 中加载 Python 包。也可以把参数换成解压后的项目根目录（其中应有 `pdp/taskauth/server.py`）。已将兼容的 `taskauth-pdp` 安装到所选 Python 环境时，可省略源码参数。此模式不需要 OpenClaw Gateway、Docker、Cedar 或模型密钥来运行授权服务。
 
-### 终端二，启用插件的 TaskAuth 后端
+### 终端二，启动 OpenCode
 
 进入要使用 OpenCode 的工作区，确保实际加载的插件目录已更新。若 Git 工作目录与已安装的插件是两份副本，请先同步插件文件并重启 OpenCode。
 
 ```sh
-PERSONALIZED_APPROVAL_BACKEND=taskauth opencode
+opencode --standalone
 ```
 
 在 OpenCode 会话中依次输入下面两条命令。
@@ -41,14 +41,22 @@ PERSONALIZED_APPROVAL_BACKEND=taskauth opencode
 ```
 
 - 看到 **TaskAuth PDP/PAP 已连接** 表示已完成带签名的 PAP 请求，并从服务端读取到当前工作区和会话的规则统计。
-- 看到 **本地 SQLite 已连接** 表示当前进程仍使用独立模式。请检查启动 OpenCode 的终端环境和插件加载位置。
+- 看到 **本地 SQLite 已连接** 表示当前进程使用独立模式。请检查环境变量、插件选项和实际加载的插件版本。
 - 连接失败时，检查服务是否运行，以及两个终端的用户、`XDG_CONFIG_HOME` 和端口是否一致。服务和客户端都用环境变量 `PERSONALIZED_APPROVAL_PORT` 覆盖默认端口 8788。外部服务端口 8787 上未经扩展的 TaskAuth 不能处理这些请求。
 
-单次启动参数不会改变下次启动的默认值。要持续使用服务，可在启动 OpenCode 的环境中设置 `export PERSONALIZED_APPROVAL_BACKEND=taskauth`。若通过 OpenCode 的 `plugins` 配置显式加载插件，也可将 `"backend": "taskauth"` 合入该插件的 `options`。环境变量优先。只加载一个插件副本。
+### 可选的本地模式
+
+只使用插件内的 SQLite 时，无需启动服务。在项目目录执行以下命令。
+
+```sh
+PERSONALIZED_APPROVAL_BACKEND=local opencode --standalone
+```
+
+后端选择顺序为环境变量 `PERSONALIZED_APPROVAL_BACKEND`、插件选项 `options.backend`、默认值 `taskauth`。升级后若仍配置了 `local`，请移除该覆盖并重启 OpenCode。服务不可用时不会自动切换到 `local`。
 
 ## 用五分钟验证
 
-在新测试目录按照 [README 的端到端示例](README.md#端到端示例) 准备文件和原生 `ask` 权限，将其中的 `opencode` 启动命令替换为上面的带环境变量的版本。
+保持终端一的服务运行，按照 [README 的端到端示例](README.md#端到端示例) 准备测试文件和原生 `ask` 权限。
 
 | 操作 | 期望结果 |
 | --- | --- |
@@ -116,6 +124,7 @@ export PYTHONPATH="$HOME/Downloads/openclaw_task_authorization-main.zip/openclaw
 export PYTHON="${XDG_DATA_HOME:-$HOME/.local/share}/opencode-approval-venv/bin/python"
 npm test
 npm run test:taskauth
+"$PYTHON" test/opencode_e2e.py --opencode "$(command -v opencode)"
 "$PYTHON" test/opencode_e2e.py --backend local --opencode "$(command -v opencode)"
 "$PYTHON" test/opencode_e2e.py --backend taskauth --opencode "$(command -v opencode)"
 ```
