@@ -1,4 +1,6 @@
 import { realpathSync } from "node:fs"
+import { TaskAuth } from "./taskauth.js"
+import { request } from "./policy.js"
 import { bind, capture } from "./paths.js"
 import { command, preference } from "./commands.js"
 import { learnWithModel, modelOptions } from "./model-learning.js"
@@ -21,7 +23,9 @@ export default {
     if (!workspaceID) {
       try {
         root = realpathSync.native(directory)
-        db = await openStore(ctx.location, root)
+        const backend = process.env.PERSONALIZED_APPROVAL_BACKEND ?? ctx.options?.backend ?? "local"
+        if (!["local", "taskauth"].includes(backend)) throw new Error("未知审批后端")
+        db = backend === "taskauth" ? new TaskAuth(ctx.location, root) : await openStore(ctx.location, root)
       } catch (error) {
         console.error("[personalized-approval] 无法打开审批库", error.message)
       }
@@ -82,8 +86,16 @@ export default {
         remember(evaluated, k, record)
         // Rule lookup and the audit entry commit together with respect to a
         // concurrent revocation from another OpenCode process.
-        if (e.effect === "ask" && db.authorize(record)) {
-          e.effect = "allow"
+        if (e.effect === "ask") {
+          const tool = entry.call.tool.startsWith("patch-") ? "patch" : entry.call.tool
+          if (!(await db.authorize(record, tool))) return
+          // An RPC may have yielded while the session, path or preview changed.
+          if (db instanceof TaskAuth && !(await eligible(e.sessionID))) return
+          if (calls.get(k) !== entry || entry.agent !== e.agent || e.sessionID !== record.session ||
+              e.source?.messageID !== messageID || e.source?.id !== id || e.source?.type !== "tool" || e.message) return
+          const current = bind(directory, root, entry.call, e)
+          if (e.effect === "ask" && current?.operation === action.operation && current.file === action.file)
+            e.effect = "allow"
         } else if (e.effect === "allow") {
           entry.native = record
         }
@@ -92,13 +104,13 @@ export default {
       }
     })
 
-    await ctx.tool.hook("execute.after", (e) => {
+    await ctx.tool.hook("execute.after", async (e) => {
       const k = key(e.sessionID, e.messageID, e.id)
       const entry = calls.get(k)
       calls.delete(k)
       if (entry?.native && e.status === "completed") {
         try {
-          db.observe(entry.native, "native")
+          await request(db, entry.native.session, "evidence", { ...entry.native, origin: "native" })
         } catch (err) {
           console.error("[personalized-approval]", err.message)
         }
@@ -106,9 +118,9 @@ export default {
     })
 
     const pruneDeleted = ctx.options?.pruneDeletedSessions === true
-    function receive({ type, data }) {
+    async function receive({ type, data }) {
       if (type === "session.deleted" && pruneDeleted && db && data.sessionID) {
-        db.pruneDeletedSession(data.sessionID)
+        await request(db, data.sessionID, "prune")
         return
       }
       if (type === "permission.asked" && data.source?.type === "tool") {
@@ -128,7 +140,7 @@ export default {
         const observed = pending.get(k)
         pending.delete(k)
         if (observed && ["once", "always", "reject"].includes(data.reply))
-          db.observe(observed, data.reply, data.requestID)
+          await request(db, observed.session, "evidence", { ...observed, origin: data.reply, reference: data.requestID })
       }
     }
     const events = ctx.event.subscribe({
@@ -138,7 +150,7 @@ export default {
     const listening = (async () => {
       for await (const event of events) {
         try {
-          receive(event)
+          await receive(event)
         } catch (err) {
           console.error("[personalized-approval] 审批证据写入失败", err.message)
         }
@@ -151,13 +163,9 @@ export default {
       const intent = preference(e.prompt.text)
       try {
         if (!(await eligible(e.sessionID))) return
-        db.run(
-          "INSERT OR IGNORE INTO prompts VALUES (?,?,?)",
-          e.messageID,
-          e.sessionID,
-          digest(e.prompt.text),
-        )
-        if (intent) db.directive(e.sessionID, e.messageID, intent)
+        await request(db, e.sessionID, "prompt", {
+          message: e.messageID, fingerprint: digest(e.prompt.text), directive: intent,
+        })
       } catch (err) {
         // An explicit retraction must not be silently ignored before the next tool.
         if (intent?.intent === "revoke") throw err
@@ -170,7 +178,7 @@ export default {
         try {
           if (!(await eligible(e.sessionID))) return
           const model = ctx.options.learnModel
-          const due = db.turn(e.sessionID, interval, !model)
+          const due = await request(db, e.sessionID, "turn", { interval, local: !model })
           if (due && model) await learnWithModel(ctx, db, e.sessionID, model, "both", { automatic: true })
         } catch (err) {
           console.error("[personalized-approval] 本轮自动学习未完成", err.message)
@@ -187,7 +195,7 @@ export default {
           const options = modelOptions(prompt.text)
           const text = options
             ? await learnWithModel(ctx, db, sessionID, options.model, options.anchors)
-            : command(db, sessionID, prompt.text)
+            : await command(db, sessionID, prompt.text)
           // OpenCode displays description, but serializes text into model requests.
           await ctx.session.synthetic({ sessionID, text: "已执行审批管理命令。", description: text, resume: false })
         },
@@ -196,7 +204,7 @@ export default {
     return async () => {
       controller.abort()
       await listening
-      db?.db.close()
+      db?.db?.close()
     }
   },
 }

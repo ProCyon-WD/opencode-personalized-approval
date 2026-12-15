@@ -5,13 +5,20 @@ import path from "node:path"
 import { family, folded, isOperation, matches, validSelector } from "./paths.js"
 
 export const digest = (...values) => createHash("sha256").update(JSON.stringify(values)).digest("hex")
-export async function openStore(location, root) {
-  const dir = path.join(
-    process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state"),
-    "opencode-personalized-approval",
-  )
+export const workspaceKey = (location, root) => digest(location.project.id, root, location.workspaceID ?? null)
+export const stateDirectory = () => path.join(
+  process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state"),
+  "opencode-personalized-approval",
+)
+export function openStore(location, root) {
+  return openWorkspace(workspaceKey(location, root))
+}
+
+export async function openWorkspace(workspace) {
+  if (typeof workspace !== "string" || !/^[a-f0-9]{64}$/.test(workspace)) throw new Error("无效工作区")
+  const dir = stateDirectory()
   mkdirSync(dir, { recursive: true, mode: 0o700 })
-  const file = path.join(dir, digest(location.project.id, root, location.workspaceID ?? null) + ".sqlite")
+  const file = path.join(dir, workspace + ".sqlite")
   const db = process.versions.bun
     ? new (await import("bun:sqlite")).Database(file, { create: true })
     : new (await import("node:sqlite")).DatabaseSync(file)
@@ -116,23 +123,29 @@ export class Store {
       session,
     )
   }
-  match(session, operation, file) {
-    if (!validSelector(file) || file.includes("*")) return
+  evaluate(session, operation, file) {
     const rules = this.all(
-      "SELECT * FROM rules WHERE operation=? AND (session='' OR session=?) AND status!='candidate'",
-      operation,
-      session,
+      "SELECT * FROM rules WHERE operation=? AND (session='' OR session=?) AND status!='candidate' ORDER BY id",
+      operation, session,
     )
-    if (rules.some((r) => r.status === "revoked" && matches(r.selector, file, true))) return
-    return rules.find((r) => r.status === "active" && matches(r.selector, file))
+    const version = digest(rules.map((r) => [r.id, r.status, r.session, r.operation, r.selector]))
+    if (!validSelector(file) || file.includes("*") || operation === "append") return { version }
+    const veto = rules.find((r) => r.status === "revoked" && matches(r.selector, file, true))
+    if (veto) return { version, veto: veto.id }
+    return { version, rule: rules.find((r) => r.status === "active" && matches(r.selector, file)) }
+  }
+  match(session, operation, file) {
+    return this.evaluate(session, operation, file).rule
+  }
+  decide(record) {
+    return this.transaction(() => {
+      const { rule, veto, version } = this.evaluate(record.session, record.operation, record.file)
+      if (rule) this.observe(record, "baseline", rule.id)
+      return { version, matched: rule?.id, veto }
+    })
   }
   authorize(record) {
-    return this.transaction(() => {
-      const rule = this.match(record.session, record.operation, record.file)
-      if (!rule) return false
-      this.observe(record, "baseline", rule.id)
-      return true
-    })
+    return Boolean(this.decide(record).matched)
   }
   reviews(id) {
     // The originating rule keeps its immutable session and selector even if

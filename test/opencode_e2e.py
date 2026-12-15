@@ -74,7 +74,9 @@ def until(fn, label, timeout=25):
 
 
 class LocalHost:
-    def __init__(self, binary, work, model_port, plugin_options=None):
+    def __init__(self, binary, work, model_port, plugin_options=None, *, backend="local"):
+        self.backend = backend
+        self.policy_state = work / ("service-state" if backend == "taskauth" else "state")
         self.binary = binary
         self.work = work
         self.project = work / "project"
@@ -117,11 +119,38 @@ class LocalHost:
         return json.loads(data) if data.strip() else None
 
     @contextlib.contextmanager
+    def policy_service(self, env):
+        env["PERSONALIZED_APPROVAL_BACKEND"] = self.backend
+        if self.backend == "local":
+            yield
+            return
+        server = Path(__file__).resolve().parents[1] / "service/serve.py"
+        # Keep the service's database separate to detect any accidental local write or fallback.
+        with (self.work / "taskauth.log").open("a") as log:
+            process = subprocess.Popen(
+                [sys.executable, "-B", str(server), "--port", "0"], stdout=subprocess.PIPE, stderr=log,
+                env={**env, "XDG_STATE_HOME": str(self.policy_state)}, text=True,
+            )
+            try:
+                started = process.stdout.readline()
+                if not started:
+                    raise RuntimeError((self.work / "taskauth.log").read_text()[-1000:])
+                env["PERSONALIZED_APPROVAL_PORT"] = started.strip().rsplit(":", 1)[1]
+                self.service = process
+                yield
+            finally:
+                process.terminate()
+                process.wait(5)
+                process.stdout.close()
+                local = self.work / "state" / "opencode-personalized-approval"
+                assert not list(local.glob("*.sqlite")), "plugin unexpectedly opened a local database"
+
+    @contextlib.contextmanager
     def running(self):
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith("OPENCODE_")}
         env.update({f"XDG_{key}_HOME": str(self.work / key.lower()) for key in ["STATE", "CACHE", "CONFIG", "DATA"]})
         env.update(OPENCODE_SERVER_PASSWORD=self.password, NO_PROXY="127.0.0.1,localhost", no_proxy="127.0.0.1,localhost")
-        with (self.work / "host.log").open("w") as log:
+        with self.policy_service(env), (self.work / "host.log").open("w") as log:
             process = subprocess.Popen([self.binary, "serve", "--hostname", "127.0.0.1", "--port", str(self.port)],
                                        cwd=self.project, env=env, stdout=log, stderr=log)
             try:
@@ -172,12 +201,16 @@ def verify(host, model):
         s = host.session(inherit=True)
         assert host.api(s)["data"]["subpath"] == "module"
         cmd(s, "help")
+        cmd(s, "status")
         write(s, "guide.md", "first")
         reply(s, "once")
         until(lambda: guide.read_text() == "first", "first write")
         idle(s)
+        expected_backend = "TaskAuth PDP/PAP" if host.backend == "taskauth" else "本地 SQLite"
+        assert any(expected_backend in m.get("description", "") for m in host.api(s + "/context")["data"]
+                   if m["type"] == "synthetic")
         cmd(s, "learn")
-        dbpath = next((host.work / "state" / "opencode-personalized-approval").glob("*.sqlite"))
+        dbpath = next((host.policy_state / "opencode-personalized-approval").glob("*.sqlite"))
         with contextlib.closing(sqlite3.connect(dbpath)) as db:
             rule, status = db.execute("SELECT id,status FROM rules WHERE selector='docs/guide.md'").fetchone()
             assert status == "candidate"
@@ -233,6 +266,22 @@ def verify(host, model):
                 for m in host.api(other + "/context")["data"]), "native denied tool call")
             idle(other)
             assert blocked.read_text() == "original" and not pending(other)
+            if host.backend == "taskauth":
+                audit = dbpath.parent / "taskauth-audit.jsonl"
+                rows = [json.loads(line) for line in audit.read_text().splitlines()]
+                assert any(r.get("matched_rule_id") and r["decision"] == "allow" for r in rows)
+                assert any(r["reason_code"] == "revoked" for r in rows)
+                assert not any(r["request"]["context"]["file"] == "docs/blocked.md" for r in rows)
+                assert not any(r["request"]["context"]["operation"] == "append" for r in rows)
+                # Active wildcard still exists, but no offline approval is permitted.
+                idle(other)
+                host.service.terminate()
+                host.service.wait(5)
+                write(other, "guide.md", "offline")
+                reply(other, "reject")
+                idle(other)
+                assert guide.read_text() == "second"
+                print("PASS: TaskAuth audit, native boundaries and offline fallback")
     with host.running():
         write(s, "guide.md", "afterrestart")
         reply(s, "reject")
@@ -263,7 +312,7 @@ def verify_automatic(host, model):
         host.api(s + "/prompt", {"text": f"TEST_WRITE {file} updated"})
         request = until(lambda: host.api(s + "/permission")["data"], "native request")[0]
         host.api(s + "/permission/" + request["id"] + "/reply", {"decision": "once"})
-        database = next((host.work / "state" / "opencode-personalized-approval").glob("*.sqlite"))
+        database = next((host.policy_state / "opencode-personalized-approval").glob("*.sqlite"))
         with contextlib.closing(sqlite3.connect(database)) as db:
             def completed():
                 return db.execute("SELECT count(*) FROM auto_reviews WHERE session=? AND owner IS NULL", (sid,)).fetchone()[0]
@@ -284,7 +333,9 @@ def verify_automatic(host, model):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--opencode", default="opencode")
-    binary = shutil.which(parser.parse_args().opencode)
+    parser.add_argument("--backend", choices=["local", "taskauth"], default="local")
+    args = parser.parse_args()
+    binary = shutil.which(args.opencode)
     if not binary:
         parser.error("OpenCode executable missing")
     with tempfile.TemporaryDirectory(prefix="approval-e2e-") as work, ThreadingHTTPServer(("127.0.0.1", 0), FixtureModel) as model:
@@ -292,7 +343,7 @@ if __name__ == "__main__":
         thread = threading.Thread(target=model.serve_forever, daemon=True)
         thread.start()
         try:
-            host = LocalHost(binary, Path(work).resolve(), model.server_port)
+            host = LocalHost(binary, Path(work).resolve(), model.server_port, backend=args.backend)
             # Launch in a Git subdirectory, with a project root distinct from the approval root.
             subprocess.run(["git", "init", "-q", str(host.project)], check=True)
             module = host.project / "module"
@@ -303,7 +354,7 @@ if __name__ == "__main__":
             automatic.mkdir()
             verify_automatic(LocalHost(binary, automatic, model.server_port, {
                 "learnEvery": 1, "learnModel": "current", "pruneDeletedSessions": True,
-            }), model)
+            }, backend=args.backend), model)
         finally:
             model.shutdown()
             thread.join()

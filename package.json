@@ -4,6 +4,9 @@
   "description": "Learn and review workspace-scoped file approval preferences in OpenCode 2",
   "type": "module",
   "exports": { ".": "./src/plugin.js" },
-  "scripts": { "test": "node --test test/*.test.js" },
-  "files": ["src", "README.md"]
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "test:taskauth": "node --test test/taskauth.integration.js"
+  },
+  "files": ["src", "service/worker.js", "service/serve.py", "service/start.sh", "README.md", "TASKAUTH.md"]
 }

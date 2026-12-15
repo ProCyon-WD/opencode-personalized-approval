@@ -1,3 +1,4 @@
+import { request } from "./policy.js"
 import { isOperation, validSelector } from "./paths.js"
 
 const verbs = { 追加: "append", 新建: "create", 覆盖: "overwrite", 修改: "edit", 编辑: "edit" }
@@ -25,6 +26,7 @@ export function preference(text) {
     }
 }
 const help = [
+  "/approval status                   检查审批后端及规则库连接",
   "/approval learn                    从本会话证据生成候选",
   "/approval learn --model current|provider/model [--anchors both|query|call]",
   "/approval list                     查看本项目及本会话的规则",
@@ -49,25 +51,22 @@ export function command(store, session, input) {
   }
   const [verb, ...rest] = args
   if ((!verb || verb === "help") && !rest.length) return help
-  if (verb === "learn" && !rest.length)
-    return `本次学习采用 ${store.learn(session)} 条批准证据。用 /approval list 查看候选。`
-  if (verb === "list" && !rest.length)
-    return (
-      store
-        .list(session)
-        .map((r) => [r.id, r.status, r.session ? "本会话" : "工作区", r.operation, r.selector].join("  "))
-        .join("\n") || "暂无规则。出现文件审批后可运行 /approval learn。"
-    )
-  if (verb === "show" && rest.length === 1) {
-    const rule = store.list(session).find((r) => r.id === rest[0])
-    if (!rule) throw new Error("找不到规则")
-    const evidence = store.all(
-      "SELECT e.* FROM evidence e JOIN links l ON e.id=l.evidence WHERE l.rule=? ORDER BY e.at,e.id",
-      rule.id,
-    )
-    const reviews = store.reviews(rule.id)
-    return JSON.stringify({ rule, evidence, reviews }, null, 2)
+  // The same command renderer handles synchronous local and asynchronous PAP results.
+  function run(method, data, format) {
+    const result = request(store, session, method, data)
+    return result instanceof Promise ? result.then(format) : format(result)
   }
+  if (verb === "status" && !rest.length)
+    return run("status", {}, (counts) =>
+      `审批后端 ${store.request ? "TaskAuth PDP/PAP" : "本地 SQLite"} 已连接。当前可见规则 ${counts.total} 条，已启用 ${counts.active} 条，已撤销 ${counts.revoked} 条。`)
+  if (verb === "learn" && !rest.length)
+    return run("learn", {}, (n) => `本次学习采用 ${n} 条批准证据。用 /approval list 查看候选。`)
+  if (verb === "list" && !rest.length)
+    return run("rules/list", {}, (rules) =>
+      rules.map((r) => [r.id, r.status, r.session ? "本会话" : "工作区", r.operation, r.selector].join("  "))
+        .join("\n") || "暂无规则。出现文件审批后可运行 /approval learn。")
+  if (verb === "show" && rest.length === 1)
+    return run("rules/show", { id: rest[0] }, (details) => JSON.stringify(details, null, 2))
   if (verb === "propose") {
     const [op, selector, flag] = rest
     if (
@@ -79,8 +78,8 @@ export function command(store, session, input) {
       selector === "--here"
     )
       throw new Error(help)
-    const id = store.rule(flag ? session : "", op, selector, "用户手动提议")
-    return `规则 ${id}。用 /approval show ${id} 核对，再用 /approval activate ${id} 启用。`
+    return run("rules/propose", { operation: op, selector, here: Boolean(flag) },
+      (id) => `规则 ${id}。用 /approval show ${id} 核对，再用 /approval activate ${id} 启用。`)
   }
   if (verb === "activate" || verb === "revoke") {
     const [id, ...opts] = rest
@@ -94,8 +93,8 @@ export function command(store, session, input) {
       else throw new Error(help)
     }
     const status = verb === "activate" ? "active" : "revoked"
-    const target = store.change(session, id, status, here, selector)
-    return `${target}  ${status}  ${here ? "本会话" : "按规则作用域"}`
+    return run("rules/" + verb, { id, here, selector }, (target) =>
+      `${target}  ${status}  ${here ? "本会话" : "按规则作用域"}`)
   }
   throw new Error(help)
 }

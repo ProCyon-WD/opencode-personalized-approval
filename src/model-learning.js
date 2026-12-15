@@ -1,3 +1,4 @@
+import { request } from "./policy.js"
 import { randomUUID } from "node:crypto"
 import { digest } from "./store.js"
 import { family, folded, matches, validSelector } from "./paths.js"
@@ -7,11 +8,8 @@ const positive = new Set(["once", "always", "native"])
 const preferenceWords =
   /以后|今后|每次|本会话|仅这次|只[限此这]?一次|还是(?:先)?问|不要免审|不必再问|总是|always|from now on|this session|only this time|ask me/i
 
-function collect(store, session, history, anchors) {
-  const observed = store.all("SELECT * FROM evidence WHERE session=? ORDER BY at,id", session)
-  const received = new Map(
-    store.all("SELECT id,hash FROM prompts WHERE session=?", session).map((r) => [r.id, r.hash]),
-  )
+function collect({ observed, prompts }, history, anchors) {
+  const received = new Map(prompts.map((r) => [r.id, r.hash]))
   const turns = new Map()
   let user
   for (const m of history) {
@@ -52,28 +50,6 @@ async function currentModel(ctx, sessionID, history) {
 }
 
 const batchSize = 12
-
-// Reserve just one automatic batch. A successful empty answer is also reviewed.
-// A dead process releases its reservation after ten minutes; a failed call releases it immediately.
-function reserveBatch(store, session, profile, owner, examples) {
-  return store.transaction(() => {
-    const now = Date.now()
-    const seen = new Set(store.all(
-      "SELECT input FROM auto_reviews WHERE session=? AND profile=? AND (owner IS NULL OR expires>?)",
-      session, profile, now,
-    ).map((row) => row.input))
-    const batch = []
-    for (const example of examples) {
-      const input = digest(example.id, example.query.id, example.query.text)
-      if (seen.has(input)) continue
-      store.run("INSERT OR REPLACE INTO auto_reviews VALUES (?,?,?,?,?)",
-        session, profile, input, owner, now + 10 * 60 * 1000)
-      batch.push(example)
-      if (batch.length === batchSize) break
-    }
-    return batch
-  })
-}
 
 async function reviewBatch(ctx, model, session, batch) {
   const proposals = []
@@ -121,7 +97,7 @@ async function reviewBatch(ctx, model, session, batch) {
       scope: here ? session : "",
       op,
       selector: proposal.selector,
-      rows,
+      rows: rows.map((e) => ({ id: e.id, query: e.query.id })),
       inference: proposal.inference,
     })
   }
@@ -138,12 +114,14 @@ export async function learnWithModel(ctx, store, session, requested, anchors, { 
     model = { providerID: requested.slice(0, slash), id: requested.slice(slash + 1) }
   }
   if (!model) throw new Error("无法确定当前会话的模型，请传入 provider/model")
-  let examples = collect(store, session, history, anchors)
+  let examples = collect(await request(store, session, "reviews/input"), history, anchors)
   let owner
   if (automatic) {
     owner = randomUUID()
     const profile = digest(model.providerID, model.id, model.variant ?? null, anchors)
-    examples = reserveBatch(store, session, profile, owner, examples)
+    const inputs = examples.map((e) => digest(e.id, e.query.id, e.query.text))
+    const batch = new Set(await request(store, session, "reviews/reserve", { profile, owner, inputs }))
+    examples = examples.filter((_, i) => batch.has(inputs[i]))
   }
   if (!examples.length) return "当前可核对的用户原话和审批记录没有匹配项。"
   try {
@@ -153,35 +131,12 @@ export async function learnWithModel(ctx, store, session, requested, anchors, { 
       const reviewed = await reviewBatch(ctx, model, session, batch)
       proposals.push(...reviewed)
     }
-    const count = store.transaction(() => {
-      if (owner) {
-        const result = store.run("UPDATE auto_reviews SET owner=NULL, expires=0 WHERE owner=?", owner)
-        if (Number(result.changes) !== examples.length) throw new Error("本次自动审阅已过期，请在下轮重试")
-      }
-      const ids = new Set()
-      const rejects = store.all("SELECT operation,file FROM evidence WHERE session=? AND origin='reject'", session)
-      for (const p of proposals) {
-        if (rejects.some((e) => e.operation === p.op && matches(p.selector, e.file, true))) continue
-        if (p.rows.some((e) => !store.get("SELECT 1 FROM evidence WHERE id=?", e.id))) continue
-        const id = store.rule(p.scope, p.op, p.selector, "模型提议，本地证据校验")
-        ids.add(id)
-        for (const e of p.rows) {
-          store.link(id, e.id)
-          store.run(
-            "INSERT OR IGNORE INTO reviews VALUES (?,?,?,?,?)",
-            id,
-            e.id,
-            e.query.id,
-            p.inference,
-            model.providerID + "/" + model.id,
-          )
-        }
-      }
-      return ids.size
+    const count = await request(store, session, "reviews/commit", {
+      owner, proposals, count: examples.length, model: model.providerID + "/" + model.id,
     })
     return `已审阅 ${examples.length} 条证据，涉及 ${count} 条不同的候选规则。用 /approval list 查看状态。`
   } catch (error) {
-    if (owner) store.run("DELETE FROM auto_reviews WHERE owner=?", owner)
+    if (owner) await request(store, session, "reviews/release", { owner })
     throw error
   }
 }
